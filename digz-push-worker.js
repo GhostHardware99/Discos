@@ -23,10 +23,10 @@ async function push(env, endpoint) {
   return fetch(endpoint, { method: 'POST', headers: { Authorization: await vapid(env, endpoint), TTL: '86400', Urgency: 'high', 'Content-Length': '0' } });
 }
 const LEAD = 1000; // nunca antes de la hora: solo 1 s de margen sobre el minuto exacto del cron
-const dueAt = (p, off) => { const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(p.d || ''), t = /^(\d\d):(\d\d)$/.exec(p.t || '09:00'); return m && t ? Date.UTC(+m[1], +m[2] - 1, +m[3], +t[1], +t[2]) - (off || 0) * 60000 : Infinity; };
+const dueAt = (p, off) => { if (p.u > 0) return p.u; const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(p.d || ''), t = /^(\d\d):(\d\d)$/.exec(p.t || '09:00'); return m && t ? Date.UTC(+m[1], +m[2] - 1, +m[3], +t[1], +t[2]) - (off || 0) * 60000 : Infinity; };
 const todayOf = (now, off) => new Date(now + (off || 0) * 60000).toISOString().slice(0, 10);
 const skey = (p) => p.k + '|' + p.d + '|' + p.t;
-function nextDue(s, now) { const today = todayOf(now, s.off); let m = Infinity; for (const p of s.plans || []) { if (p.d < today || (s.sent || {})[skey(p)]) continue; m = Math.min(m, dueAt(p, s.off)); } return m; }
+function nextDue(s, now) { let m = Infinity; for (const p of s.plans || []) { const u = dueAt(p, s.off); if (u < now - 20 * 3600000 || (s.sent || {})[skey(p)]) continue; m = Math.min(m, u); } return m; }
 async function setIdx(env, id, v) { const idx = (await env.PUSH.get('idx', 'json')) || {}; if (v === Infinity || v == null) delete idx[id]; else idx[id] = v; await env.PUSH.put('idx', JSON.stringify(idx)); }
 export default {
   async fetch(req, env) {
@@ -41,7 +41,7 @@ export default {
       if (u.pathname === '/sync') {
         const ep = b.sub && b.sub.endpoint; if (!ep || !/^https:\/\//.test(ep)) return J({ error: 'sub' }, 400);
         const id = await sha(ep), old = JSON.parse((await env.PUSH.get('s:' + id)) || '{}'), sent = old.sent || {}, keep = {};
-        const plans = (b.plans || []).slice(0, 500).map(p => ({ k: String(p.k).slice(0, 200), ar: String(p.ar || '').slice(0, 120), al: String(p.al || '').slice(0, 160), d: String(p.d), t: /^\d\d:\d\d$/.test(p.t) ? p.t : '09:00' }));
+        const plans = (b.plans || []).slice(0, 500).map(p => ({ k: String(p.k).slice(0, 200), ar: String(p.ar || '').slice(0, 120), al: String(p.al || '').slice(0, 160), d: String(p.d), t: /^\d\d:\d\d$/.test(p.t) ? p.t : '09:00', u: Math.round(+p.u) > 0 ? Math.round(+p.u) : 0 }));
         plans.forEach(p => { const x = p.k + '|' + p.d + '|' + p.t; if (sent[x]) keep[x] = 1; });
         await env.PUSH.put('s:' + id, JSON.stringify({ endpoint: ep, off: Math.max(-840, Math.min(840, +b.off || 0)), plans, sent: keep }));
         await setIdx(env, id, nextDue({ plans, sent: keep, off: Math.max(-840, Math.min(840, +b.off || 0)) }, Date.now()));
@@ -71,7 +71,7 @@ export default {
       if (idx[id] > now + LEAD) continue;
       const s = JSON.parse((await env.PUSH.get('s:' + id)) || 'null'); if (!s) { delete idx[id]; changed = true; continue; }
       const today = todayOf(now, s.off), sent = s.sent || {};
-      const due = (s.plans || []).filter(p => p.d === today && dueAt(p, s.off) <= now + LEAD && !sent[skey(p)]);
+      const due = (s.plans || []).filter(p => { const u = dueAt(p, s.off); return u <= now + LEAD && u > now - 20 * 3600000 && !sent[skey(p)]; });
       if (due.length) {
         await env.PUSH.put('l:' + id, JSON.stringify({ items: due.map(p => ({ al: p.al, ar: p.ar, d: p.d, t: p.t })) }), { expirationTtl: 86400 });
         const r = await push(env, s.endpoint);
